@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 import requests
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import backend
@@ -36,6 +38,7 @@ class MarketFallbackTests(unittest.TestCase):
         ))
         clock.start()
         self.addCleanup(clock.stop)
+        self.addCleanup(st.cache_data.clear)
         self.download.return_value = pd.DataFrame()
         self.get.return_value = response(404)
 
@@ -185,6 +188,29 @@ class MarketFallbackTests(unittest.TestCase):
             self.assertEqual((row["dataStatus"], row["source"], row["timestamp"], row["as_of"]),
                              ("stale", "Yahoo Finance", original_time, original_time))
             self.assertTrue(row["stale"])
+
+    def test_alternate_streamlit_imports_backend_without_pythonpath(self):
+        repo = Path(__file__).resolve().parents[1]
+        subprocess.run(
+            [sys.executable, "-I", "-c", """
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+from streamlit.testing.v1 import AppTest
+
+path = Path(sys.argv[1])
+assert str(path.parents[1]) not in sys.path
+assert "backend" not in sys.modules
+with patch("yfinance.download", return_value=None), patch("requests.get") as get:
+    get.return_value.ok = False
+    get.return_value.status_code = 404
+    app = AppTest.from_file(str(path)).run()
+assert not app.error and not app.exception, list(app.error) + list(app.exception)
+assert app.get("iframe")
+""", str(repo / ".streamlit" / "app.py")],
+            check=True, env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
+        )
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is needed to exercise the dashboard JavaScript")
     def test_root_dashboard_distinguishes_partial_stale_and_unavailable(self):

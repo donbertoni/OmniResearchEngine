@@ -1,9 +1,15 @@
 import base64
 import json
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 import streamlit as st
 import streamlit.components.v1 as components
+
+repo_root = str(Path(__file__).resolve().parents[1])
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
 
 try:
     from backend import CATEGORIES_TRADFI, CATEGORIES_CRYPTO, MACRO_BENCHMARKS, CRYPTO_BENCHMARKS, _market_row, fetch_realtime_quotes
