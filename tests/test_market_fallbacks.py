@@ -88,6 +88,7 @@ class MarketFallbackTests(unittest.TestCase):
         self.assertEqual(quotes["BTC-USD"]["as_of"], "2023-11-14T22:13:20+00:00")
         self.assertEqual(quotes["ETH-USD"]["as_of"], quotes["BTC-USD"]["as_of"])
         self.assertIsNone(quotes["EURUSD=X"]["change"])
+        self.assertEqual(quotes["EURUSD=X"]["as_of"], "2023-11-13")
 
     def test_yahoo_success_skips_fallback_and_failures_preserve_last_good(self):
         self.download.return_value = pd.DataFrame(
@@ -95,12 +96,18 @@ class MarketFallbackTests(unittest.TestCase):
         )
         live = backend.fetch_realtime_quotes(("BTC-USD",))["BTC-USD"]
         self.assertEqual(live["source"], "Yahoo Finance")
+        self.assertEqual(live["as_of"], "2024-01-02")
         self.assertFalse(live["stale"])
         self.get.assert_not_called()
         self.download.return_value = pd.DataFrame()
         for _ in range(3):
             stale = backend.fetch_realtime_quotes(("BTC-USD",))["BTC-USD"]
             self.assertEqual(stale, dict(live, stale=True))
+
+    def test_daily_quote_preserves_provider_calendar_date(self):
+        timestamp = pd.Timestamp("2024-01-02 00:00", tz="Asia/Tokyo")
+        self.download.return_value = pd.DataFrame({("BTC-USD", "Close"): [100]}, index=[timestamp])
+        self.assertEqual(backend.fetch_realtime_quotes(("BTC-USD",))["BTC-USD"]["as_of"], "2024-01-02")
 
     def test_dominance_fallback_and_indicator_cache(self):
         self.get.side_effect = [

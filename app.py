@@ -776,7 +776,7 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
       const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[character]);
       const formatNumber = (value, currency = "USD") => new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
       const formatPercent = (value) => value == null ? "—" : `${value >= 0 ? "+" : ""}${Number(value).toFixed(2)}%`;
-      const formatTime = (value) => value ? new Date(value).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "medium" }) : "timestamp unavailable";
+      const formatTime = (value) => !value ? "timestamp unavailable" : /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split("-").reverse().join("/") : new Date(value).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "medium" });
       const statusMarkup = (quote, overview = marketState.data, ticker = "") => {
         const stale = quote ? quote.isStale : overview?.isStale;
         const status = quote?.dataStatus || overview?.dataStatus || "demo";

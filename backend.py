@@ -241,23 +241,23 @@ def _rows(value):
     return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
 
 
-def _as_of(value, unit="s"):
+def _as_of(value, unit="s", *, date_only=False):
     try:
         number = _number(value)
         timestamp = (pd.Timestamp(number, unit=unit, tz="UTC") if number is not None
-                     else pd.to_datetime(value, utc=True))
+                     else pd.to_datetime(value, utc=not date_only))
         if pd.notna(timestamp):
-            return timestamp.isoformat()
+            return timestamp.date().isoformat() if date_only else timestamp.isoformat()
     except (TypeError, ValueError, OverflowError, AttributeError):
         pass
     return _utc_now()
 
 
-def _quote(price, change, source, timestamp=None, *, unit="s"):
+def _quote(price, change, source, timestamp=None, *, unit="s", date_only=False):
     price = _number(price)
     if price is not None and price > 0:
         return {"price": price, "change": _number(change), "source": source, "stale": False,
-                "as_of": _as_of(timestamp, unit)}
+                "as_of": _as_of(timestamp, unit, date_only=date_only)}
     return None
 
 
@@ -301,7 +301,7 @@ def _yahoo_quotes(symbols):
             price = _number(close.iloc[-1])
             prev = _number(close.iloc[-2]) if len(close) >= 2 else None
             change = (price / prev - 1) * 100 if price and prev and prev > 0 else None
-            quote = _quote(price, change, "Yahoo Finance", close.index[-1])
+            quote = _quote(price, change, "Yahoo Finance", close.index[-1], date_only=True)
             if quote:
                 quotes[symbol] = quote
     return quotes
@@ -400,7 +400,7 @@ def _frankfurter_quotes(symbols):
             params={"base": base, "symbols": ",".join(dict.fromkeys(targets.values()))},
         ) or {}
         for symbol, target in targets.items():
-            quote = _quote(_object(data.get("rates")).get(target), None, "Frankfurter", data.get("date"))
+            quote = _quote(_object(data.get("rates")).get(target), None, "Frankfurter", data.get("date"), date_only=True)
             if quote:
                 quotes[symbol] = quote
     return quotes
