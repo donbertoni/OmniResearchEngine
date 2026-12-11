@@ -1,11 +1,9 @@
 import base64
 import json
-from datetime import datetime, timezone
-import requests
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
-from backend import CATEGORIES_CRYPTO, MACRO_BENCHMARKS, CRYPTO_BENCHMARKS, fetch_realtime_quotes, fetch_btc_fng, fetch_global_crypto_data
+from backend import CATEGORIES_CRYPTO, _as_of, build_market_overview, download_yahoo, fetch_provider_json, with_last_good
 
 st.set_page_config(page_title="OMNI Research Engine", page_icon="⚡", layout="wide", initial_sidebar_state="collapsed")
 
@@ -25,61 +23,54 @@ def categories(module):
     return [(name, [(a[0], a[1]) for a in data["assets"]]) for name, data in CATEGORIES_CRYPTO.items()]
 
 def heatmap(module, quotes):
-    timestamp = datetime.now(timezone.utc).isoformat()
+    prices, volumes = [], []
+    base = timestamp = None
     if module == "crypto":
-        base = float(quotes.get("BTC-USD", {"price": 77000}).get("price") or 77000)
-        prices, volumes, source = [], [], "Deribit API (BTC-PERPETUAL order book)"
+        source = "Deribit"
+        title, unit = "Order Book Depth / BTC-PERPETUAL", "M"
+        note = "Displayed resting order notional from the Deribit BTC perpetual order book, not open interest."
         try:
-            res = requests.get("https://www.deribit.com/api/v2/public/get_order_book?instrument_name=BTC-PERPETUAL&depth=250", headers={"User-Agent":"Mozilla/5.0"}, timeout=5)
-            book = res.json().get("result", {}) if res.ok else {}
+            data = fetch_provider_json(source, "https://www.deribit.com/api/v2/public/get_order_book",
+                                       params={"instrument_name": "BTC-PERPETUAL", "depth": 250})
+            book = (data or {}).get("result") or {}
             rows = book.get("bids", []) + book.get("asks", [])
-            if rows:
+            base = float(book.get("index_price") or quotes.get("BTC-USD", {}).get("price") or 0)
+            if rows and base > 0:
                 df = pd.DataFrame(rows, columns=["price", "qty"]); df = df[(df.price >= base*.85) & (df.price <= base*1.15)].copy(); df["notional"] = df.qty / 1_000_000
                 bins = pd.cut(df.price, bins=25); grouped = df.groupby(bins, observed=False).notional.sum()
                 for interval, value in grouped.items():
                     if value > 0: prices.append(float(interval.mid)); volumes.append(float(value))
-        except Exception: pass
-        if not prices: prices = [base*.95, base*.98, base*1.02, base*1.05]; volumes = [1.2, 4.8, 6.5, 3.1]
-        return {"module":module,"title":"Leverage & Open Interest / BTC-PERPETUAL","prices":prices,"volumes":volumes,"unit":"M","basePrice":base,"source":source,"timestamp":timestamp,"note":"Clusters derived from the Deribit BTC perpetual order book; fallback levels are shown only when the provider is unavailable."}
-    base = float(quotes.get("ES=F", {"price": 5000}).get("price") or 5000)
-    prices, volumes, source = [], [], "Yahoo Finance API (ES=F historical volume profile)"
-    try:
-        import yfinance as yf
-        df = yf.download("ES=F", period="3mo", interval="1h", progress=False)
-        if not df.empty:
-            if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
-            df = df.dropna(subset=["Close", "Volume"]); df["notional"] = df["Close"] * df["Volume"] / 1_000_000_000
-            bins = pd.cut(df["Close"], bins=25); grouped = df.groupby(bins, observed=False)["notional"].sum()
-            for interval, value in grouped.items():
-                if value > 0: prices.append(float(interval.mid)); volumes.append(float(value))
-    except Exception: pass
-    if not prices: prices = [base*.96, base*.99]; volumes = [18.4, 45.1]
-    return {"module":module,"title":"Volume Profile & Institutional Liquidity / ES=F","prices":prices,"volumes":volumes,"unit":"B","basePrice":base,"source":source,"timestamp":timestamp,"note":"Clusters derived from the ES=F historical volume profile; fallback levels are shown only when the provider is unavailable."}
+                timestamp = _as_of(book.get("timestamp"), "ms")
+        except (AttributeError, TypeError, ValueError):
+            prices = []
+    else:
+        source = "Yahoo Finance"
+        title, unit = "Volume Profile & Institutional Liquidity / ES=F", "B"
+        note = "Historical ES=F price × volume profile from Yahoo Finance; not live order-book liquidity."
+        try:
+            df = download_yahoo("ES=F", period="3mo", interval="1h")
+            if df is not None:
+                if isinstance(df.columns, pd.MultiIndex):
+                    df = df.droplevel(1, axis=1)
+                df = df.dropna(subset=["Close", "Volume"])
+                if not df.empty:
+                    base = float(df["Close"].iloc[-1])
+                    timestamp = _as_of(df.index[-1])
+                    df["notional"] = df["Close"] * df["Volume"] / 1_000_000_000
+                    bins = pd.cut(df["Close"], bins=25)
+                    for interval, value in df.groupby(bins, observed=False)["notional"].sum().items():
+                        if value > 0: prices.append(float(interval.mid)); volumes.append(float(value))
+        except (KeyError, TypeError, ValueError):
+            prices = []
+    current = {"module": module, "title": title, "prices": prices, "volumes": volumes,
+               "unit": unit, "basePrice": base, "source": source, "timestamp": timestamp, "note": note}
+    return with_last_good(("heatmap", module), current if prices else None) or {
+        **current, "prices": [], "volumes": [], "basePrice": None, "source": "Unavailable", "timestamp": None}
 
 @st.cache_data(ttl=60, show_spinner=False)
 def build_overview(module):
-    cats = categories(module); symbols = [s for _, aa in cats for _, s in aa]
-    benchmarks = MACRO_BENCHMARKS if module == "tradfi" else CRYPTO_BENCHMARKS
-    symbols += [x["ticker"] for x in benchmarks if x.get("ticker")]
-    symbols = tuple(dict.fromkeys(symbols))
-    try: quotes = fetch_realtime_quotes(symbols, brapi_token="")
-    except Exception: quotes = {s: {"price":0.0,"change":0.0} for s in symbols}
-    now = datetime.now(timezone.utc).isoformat(); assets=[]
-    for _, aa in cats:
-        for name, symbol in aa:
-            q=quotes.get(symbol, {"price":0.0,"change":0.0}); p=float(q.get("price",0) or 0)
-            assets.append({"name":name,"symbol":symbol,"price":p,"changePercent":float(q.get("change",0) or 0),"assetClass":"crypto" if "-USD" in symbol else "equity","source":q.get("source", "Unavailable") if p else "Unavailable","dataStatus":"live" if p else "unavailable","isStale":not bool(p),"timestamp":now,"sparkline":[]})
-    metrics=[]
-    if module == "crypto":
-        fng, fng_class = fetch_btc_fng(); glob = fetch_global_crypto_data()
-    for item in benchmarks:
-        if item.get("type") == "fng_api": metrics.append({"label":item["label"],"value":fng,"change":f"Sentiment: {fng_class}","changeValue":1 if fng_class=="Greed" else -1,"source":"Alternative.me","ticker":"FEAR_GREED"})
-        elif item.get("type") == "global_api":
-            key=item.get("sub_key"); val=glob["btc_d_val"] if key=="btc_d" else glob["usdt_d_val"]; ch=glob["btc_d_chg"] if key=="btc_d" else glob["usdt_d_chg"]; metrics.append({"label":item["label"],"value":val,"change":f"{ch:+.2f}%","changeValue":ch,"source":"CoinGecko","ticker":("BTC.D" if key=="btc_d" else "USDT.D")})
-        else:
-            q=quotes.get(item["ticker"], {"price":0.0,"change":0.0}); ch=float(q.get("change",0) or 0); p=float(q.get("price",0) or 0); metrics.append({"label":item["label"],"value":f"{item.get('prefix','')}{p:,.2f}" if p else "NO DATA","change":f"{ch:+.2f}%","changeValue":ch,"source":q.get("source", "Unavailable") if p else "Unavailable","ticker":item["ticker"],"key":item.get("key")})
-    available=[a for a in assets if a["price"]>0]
-    return {"module":module,"asOf":now,"source":"Provider-specific quotes","dataStatus":"live" if available else "unavailable","isStale":not bool(available),"assets":assets,"metrics":metrics,"kpis":{"advancing":sum(a["changePercent"]>0 for a in available),"declining":sum(a["changePercent"]<0 for a in available),"total":len(assets),"available":len(available)},"heatmap":heatmap(module,quotes),"errors":[]}
+    overview, quotes = build_market_overview(module, categories(module))
+    return dict(overview, heatmap=heatmap(module, quotes))
 
 bootstrap = {"tradfi":build_overview("tradfi"),"crypto":build_overview("crypto")}
 html = r"""﻿<!doctype html>
@@ -300,7 +291,7 @@ html = r"""﻿<!doctype html>
       .data-meta.stale { color: var(--amber); }
       .stale-note { margin-top: 7px; padding: 6px 7px; color: var(--amber); border-left: 2px solid var(--amber); background: rgba(245, 158, 11, .06); font: 8px/1.45 "IBM Plex Mono"; }
       .data-status { display: inline-block; margin-right: 5px; color: var(--green); }
-      .data-status.cached, .data-status.demo { color: var(--amber); }
+      .data-status.cached, .data-status.demo, .data-status.partial, .data-status.stale { color: var(--amber); }
       .api-error { margin-bottom: 12px; padding: 10px 12px; color: var(--red); border: 1px solid rgba(251, 113, 133, .4); background: rgba(190, 18, 60, .08); font: 10px/1.5 "IBM Plex Mono"; }
       .loading-state { padding: 22px; color: var(--muted); border: 1px dashed var(--line); font: 10px "IBM Plex Mono"; }
       .metric-value { margin: 5px 0 3px; color: var(--text); font-size: 20px; font-weight: 600; }
@@ -784,7 +775,7 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
       const currentModule = () => document.querySelector('input[name="module"]:checked').value;
       const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[character]);
       const formatNumber = (value, currency = "USD") => new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
-      const formatPercent = (value) => `${value >= 0 ? "+" : ""}${Number(value).toFixed(2)}%`;
+      const formatPercent = (value) => value == null ? "—" : `${value >= 0 ? "+" : ""}${Number(value).toFixed(2)}%`;
       const formatTime = (value) => value ? new Date(value).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "medium" }) : "timestamp unavailable";
       const statusMarkup = (quote, overview = marketState.data, ticker = "") => {
         const stale = quote ? quote.isStale : overview?.isStale;
@@ -795,7 +786,7 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
         return `<div class="data-meta ${stale ? "stale" : ""}"><span class="data-status ${status}">${status.toUpperCase()}${stale ? " · STALE" : ""}</span>${prefix ? ` · ${escapeHtml(prefix)}` : ""} · ${escapeHtml(source)} · ${escapeHtml(formatTime(timestamp))}</div>${quote?.error ? `<div class="stale-note">Provider warning: ${escapeHtml(quote.error)}</div>` : ""}`;
       };
       const quoteFor = (symbol) => marketState.data?.assets?.find((asset) => asset.symbol === symbol);
-      const displayPrice = (quote) => quote ? `${quote.assetClass === "equity" && quote.symbol.endsWith(".SA") ? "R$ " : "$ "}${formatNumber(quote.price)}` : "NO DATA";
+      const displayPrice = (quote) => quote && quote.dataStatus !== "unavailable" ? `${quote.assetClass === "equity" && quote.symbol.endsWith(".SA") ? "R$ " : "$ "}${formatNumber(quote.price)}` : "NO DATA";
       const trendClass = (value) => value > 0 ? "positive" : value < 0 ? "negative" : "neutral";
 
       const TRADINGVIEW_SYMBOLS = {
@@ -820,7 +811,7 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
              <div class="category-top"><div class="category-name" title="${escapeHtml(t(name))}">${escapeHtml(t(name))}</div><input type="checkbox" data-category="${escapeHtml(name)}" checked onchange="renderReport()" aria-label="${configState.language === "EN" ? "Include" : "Incluir"} ${escapeHtml(t(name))}" /></div>
             ${categoryAssets.map(([asset, ticker]) => {
               const quote = assets.find((item) => item.symbol === ticker);
-               return `<div class="asset-row"><div class="asset-main"><div class="asset-name">${escapeHtml(asset)}</div><div class="asset-detail ${trendClass(quote?.changePercent || 0)}">${quote ? `${displayPrice(quote)} ${formatPercent(quote.changePercent)}` : copy().noData}</div></div><div class="asset-action">${chartButton(ticker)}</div>${statusMarkup(quote, marketState.data, ticker)}</div>`;
+               return `<div class="asset-row"><div class="asset-main"><div class="asset-name">${escapeHtml(asset)}</div><div class="asset-detail ${trendClass(quote?.changePercent || 0)}">${quote && quote.dataStatus !== "unavailable" ? `${displayPrice(quote)} ${formatPercent(quote.hasChange ? quote.changePercent : null)}` : copy().noData}</div></div><div class="asset-action">${chartButton(ticker)}</div>${statusMarkup(quote, marketState.data, ticker)}</div>`;
             }).join("")}
           </div>
         `).join("");
@@ -830,7 +821,7 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
         const overview = marketState.data;
         if (!overview) { $("#metric-list").innerHTML = `<div class="${marketState.error ? "api-error" : "loading-state"}">${escapeHtml(marketState.error || "Connecting to the market data service…")}</div>`; return; }
         const metrics = overview.metrics || [];
-        $("#metric-list").innerHTML = metrics.map((metric) => { const ticker=metric.ticker || metric.symbol || metric.key || metric.label; const symbol=tradingViewSymbol(ticker); return `<div class="metric-card"><div class="metric-top"><span class="metric-title-line"><span>${escapeHtml(metric.label)}</span>${symbol ? `<button class="asset-chart-trigger" data-popup-chart="${escapeHtml(symbol)}" type="button">${configState.language === "EN" ? "VIEW CHART" : "VER GRÁFICO"}</button>` : ""}</span><span class="source">${escapeHtml(metric.source)}</span></div><div class="metric-value">${escapeHtml(metric.value)}</div><div class="${trendClass(metric.changeValue || 0)}">${escapeHtml(metric.change)}</div>${statusMarkup(null, overview)}</div>`; }).join("");
+        $("#metric-list").innerHTML = metrics.map((metric) => { const ticker=metric.ticker || metric.symbol || metric.key || metric.label; const symbol=tradingViewSymbol(ticker); return `<div class="metric-card"><div class="metric-top"><span class="metric-title-line"><span>${escapeHtml(metric.label)}</span>${symbol ? `<button class="asset-chart-trigger" data-popup-chart="${escapeHtml(symbol)}" type="button">${configState.language === "EN" ? "VIEW CHART" : "VER GRÁFICO"}</button>` : ""}</span><span class="source">${escapeHtml(metric.source)}</span></div><div class="metric-value">${escapeHtml(metric.value)}</div><div class="${trendClass(metric.changeValue || 0)}">${escapeHtml(metric.change)}</div>${statusMarkup(metric)}</div>`; }).join("");
       }
 
       function renderReport() {
@@ -846,7 +837,7 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
           lines.push("", `[${categoryName.toUpperCase()}]`);
           categoryAssets.forEach(([assetName, ticker]) => {
             const quote = overview.assets.find((item) => item.symbol === ticker);
-            if (quote) lines.push(`${quote.name} (${quote.symbol}): ${displayPrice(quote)} | ${formatPercent(quote.changePercent)}`);
+            if (quote) lines.push(`${quote.name} (${quote.symbol}): ${displayPrice(quote)} | ${formatPercent(quote.hasChange ? quote.changePercent : null)} | ${quote.source} | ${quote.dataStatus}`);
           });
         });
         lines.push("", `Source: ${sourceLabel}`, `Status: ${overview.dataStatus}${overview.isStale ? " / provider warning present" : " / nominal"}`);
@@ -858,7 +849,7 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
         const heat = overview?.heatmap;
         if (!heat || !heat.prices?.length) { $("#heatmap-visual").innerHTML = `<div class="loading-state">No liquidity series available.</div>`; $("#heatmap-note").innerHTML = `<div class="loading-state">${escapeHtml(heat?.source || "Provider series unavailable")}</div>`; return; }
         const max = Math.max(...heat.volumes, 1);
-        $("#heatmap-visual").innerHTML = `<div class="eyebrow" style="color:var(--amber)">${escapeHtml(heat.title)}</div>${heat.prices.map((price, i) => { const width = Math.round(18 + (heat.volumes[i] / max) * 78); return `<div class="bar-row"><span>${escapeHtml(formatNumber(price))}</span><div class="bar-track"><div class="bar" style="width:${width}%"></div></div><span>${escapeHtml(Number(heat.volumes[i]).toFixed(2))}${escapeHtml(heat.unit)}</span></div>`; }).join("")}<div class="section-rule"></div><div class="mono" style="font-size:10px;color:var(--cyan)">SPOT · ${escapeHtml(displayPrice({price: heat.basePrice, assetClass: heat.module === "crypto" ? "crypto" : "equity", symbol: heat.module === "crypto" ? "BTC-USD" : "ES=F"}))}</div><div class="data-meta">${escapeHtml(heat.source)} · ${escapeHtml(formatTime(heat.timestamp))}</div>`;
+        $("#heatmap-visual").innerHTML = `<div class="eyebrow" style="color:var(--amber)">${escapeHtml(heat.title)}</div>${heat.prices.map((price, i) => { const width = Math.round(18 + (heat.volumes[i] / max) * 78); return `<div class="bar-row"><span>${escapeHtml(formatNumber(price))}</span><div class="bar-track"><div class="bar" style="width:${width}%"></div></div><span>${escapeHtml(Number(heat.volumes[i]).toFixed(2))}${escapeHtml(heat.unit)}</span></div>`; }).join("")}<div class="section-rule"></div><div class="mono" style="font-size:10px;color:var(--cyan)">REFERENCE · ${escapeHtml(formatNumber(heat.basePrice))}</div><div class="data-meta">${heat.stale ? "STALE · " : ""}${escapeHtml(heat.source)} · ${escapeHtml(formatTime(heat.timestamp))}</div>`;
         $("#heatmap-note").innerHTML = `<div class="eyebrow" style="color:var(--purple);margin-bottom:10px">Analyst readout</div><p><strong>${escapeHtml(heat.note)}</strong></p><div class="agent-kpis" style="margin-top:22px"><div class="mini-kpi"><div class="eyebrow">Spot</div><strong>${escapeHtml(formatNumber(heat.basePrice))}</strong></div><div class="mini-kpi"><div class="eyebrow">Source</div><strong>${escapeHtml(heat.source)}</strong></div><div class="mini-kpi"><div class="eyebrow">Clusters</div><strong>${heat.prices.length}</strong></div></div>`;
       }
 
