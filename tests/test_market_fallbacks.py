@@ -1,9 +1,12 @@
 import json
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pandas as pd
 import requests
+from streamlit.testing.v1 import AppTest
 
 import backend
 
@@ -19,11 +22,17 @@ class MarketFallbackTests(unittest.TestCase):
         for cache in (backend._last_good, backend._market_cache, backend._provider_failures):
             cache.clear()
             self.addCleanup(cache.clear)
-        for target in ("backend.requests.get", "backend.yf.download", "backend.time.sleep"):
+        for target in ("backend.requests.get", "backend.yf.download"):
             patcher = patch(target)
             mock = patcher.start()
             self.addCleanup(patcher.stop)
             setattr(self, target.rsplit(".", 1)[-1], mock)
+        self.sleep = Mock()
+        clock = patch("backend.time", SimpleNamespace(
+            sleep=self.sleep, monotonic=backend.time.monotonic, time=backend.time.time,
+        ))
+        clock.start()
+        self.addCleanup(clock.stop)
         self.download.return_value = pd.DataFrame()
         self.get.return_value = response(404)
 
@@ -148,3 +157,21 @@ class MarketFallbackTests(unittest.TestCase):
         self.assertFalse(overview["isStale"])
         self.assertEqual(overview["assets"][0]["symbol"], "HGLG11.SA")
         self.assertFalse(overview["assets"][0]["hasChange"])
+
+    def test_alternate_streamlit_preserves_cached_quote_provenance(self):
+        original_time = "2024-01-02T21:00:00+00:00"
+        quote = {"price": 100, "change": None, "source": "Yahoo Finance",
+                 "as_of": original_time, "stale": True}
+        with patch("backend.fetch_realtime_quotes", return_value={"ITUB4.SA": quote, "^GSPC": quote}):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / ".streamlit" / "app.py")).run()
+        self.assertFalse(app.exception)
+        html = app.get("iframe")[0].proto.srcdoc
+        bootstrap = html.split("window.__OMNI_BOOTSTRAP__ = ", 1)[1]
+        overview = json.JSONDecoder().raw_decode(bootstrap)[0]["tradfi"]
+        self.assertEqual(overview["dataStatus"], "stale")
+        self.assertTrue(overview["isStale"])
+        for symbol in ("ITUB4.SA", "^GSPC"):
+            row = next(row for row in overview["assets"] if row["symbol"] == symbol)
+            self.assertEqual((row["dataStatus"], row["source"], row["timestamp"], row["as_of"]),
+                             ("stale", "Yahoo Finance", original_time, original_time))
+            self.assertTrue(row["stale"])

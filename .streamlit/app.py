@@ -6,7 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 try:
-    from backend import CATEGORIES_TRADFI, CATEGORIES_CRYPTO, MACRO_BENCHMARKS, CRYPTO_BENCHMARKS, fetch_realtime_quotes
+    from backend import CATEGORIES_TRADFI, CATEGORIES_CRYPTO, MACRO_BENCHMARKS, CRYPTO_BENCHMARKS, _market_row, fetch_realtime_quotes
 except ImportError as exc:
     st.error(f"Não foi possível importar backend.py: {exc}")
     st.stop()
@@ -40,32 +40,19 @@ def build_overview(module):
     assets = []
     for category, category_assets in categories:
         for name, symbol in category_assets:
-            quote = raw.get(symbol, {"price": 0.0, "change": 0.0})
-            price = float(quote.get("price", 0) or 0)
-            assets.append({
-                "name": name, "symbol": symbol, "price": price,
-                "changePercent": float(quote.get("change", 0) or 0),
-                "assetClass": "crypto" if "-USD" in symbol else "equity",
-                "source": "Yahoo Finance / BRAPI", "dataStatus": "live" if price else "unavailable",
-                "isStale": not bool(price), "timestamp": timestamp, "sparkline": [], "error": None,
-            })
+            assets.append(_market_row(name, symbol, raw.get(symbol), timestamp))
     for definition in benchmark_defs:
         symbol = definition.get("ticker")
         if not symbol:
             continue
-        quote = raw.get(symbol, {"price": 0.0, "change": 0.0})
-        price = float(quote.get("price", 0) or 0)
-        assets.append({
-            "name": definition["label"], "symbol": symbol, "price": price,
-            "changePercent": float(quote.get("change", 0) or 0),
-            "assetClass": "crypto" if "-USD" in symbol else "equity",
-            "source": definition.get("badge", "provider"), "dataStatus": "live" if price else "unavailable",
-            "isStale": not bool(price), "timestamp": timestamp, "sparkline": [], "error": None,
-        })
+        assets.append(_market_row(definition["label"], symbol, raw.get(symbol), timestamp))
     available = [item for item in assets if item["price"] > 0]
+    live = sum(item["dataStatus"] == "live" for item in available)
+    status = ("unavailable" if not available else "stale" if not live
+              else "partial" if live < len(assets) else "live")
     return {
         "module": module, "asOf": timestamp, "source": "Yahoo Finance / BRAPI fallback",
-        "dataStatus": "live" if available else "unavailable", "isStale": not bool(available),
+        "dataStatus": status, "isStale": status != "live",
         "assets": assets,
         "categories": [{"name": n, "assets": [{"name": a, "symbol": s} for a, s in items]} for n, items in categories],
         "kpis": {"advancing": sum(x["changePercent"] > 0 for x in available), "declining": sum(x["changePercent"] < 0 for x in available), "total": len(assets), "available": len(available)},
