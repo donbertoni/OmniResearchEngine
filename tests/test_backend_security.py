@@ -54,6 +54,13 @@ class BackendSecurityTests(unittest.TestCase):
             self.assertEqual(sent.get_json()["status"], "sent")
             self.assertEqual(post.call_args.kwargs["headers"], {"Authorization": "Bearer server-key"})
 
+    def test_crm_push_refuses_key_over_plain_http(self):
+        env = {"OMNI_CRM_PUSH_TOKEN": TOKEN, "OMNI_CRM_WEBHOOK": "http://crm.example/hook", "OMNI_CRM_API_KEY": "server-key"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(backend.requests, "post") as post:
+            res = self.client.post("/api/crm/push", json={"dispatch": True}, headers={"X-Omni-Token": TOKEN})
+        self.assertEqual(res.status_code, 500)
+        post.assert_not_called()
+
     def test_root_does_not_500_without_dashboard(self):
         with mock.patch.object(backend, "DASHBOARD_DIR", "/nonexistent"):
             res = self.client.get("/")

@@ -453,6 +453,8 @@ def crm_push():
     crm_api_key = os.getenv("OMNI_CRM_API_KEY", "").strip()
     result = {"ok": True, "status": "preview", "message": "CRM payload prepared; no external request was sent.", "payload": payload}
     if webhook and payload.get("dispatch") is True:
+        if crm_api_key and not webhook.lower().startswith("https://"):
+            return jsonify({"ok": False, "error": "OMNI_CRM_WEBHOOK must use https when OMNI_CRM_API_KEY is set."}), 500
         headers = {"Authorization": f"Bearer {crm_api_key}"} if crm_api_key else {}
         try:
             response = requests.post(webhook, json=payload, headers=headers, timeout=8)
