@@ -229,3 +229,32 @@ for (const [overview, expected] of [
     assert.equal($("#heatmap-source").textContent, "SOURCE · " + expected);
 }
 """, text=True, check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is needed to exercise the dashboard JavaScript")
+    def test_alternate_dashboard_labels_partial_coverage_and_only_cached_rows_stale(self):
+        script_path = Path(__file__).resolve().parents[1] / ".streamlit" / "app.py"
+        app = AppTest.from_file(str(script_path)).run()
+        self.assertFalse(app.exception)
+        html = app.get("iframe")[0].proto.srcdoc
+        helpers = html.split("      const coverageLabel =", 1)[1].split("      const quoteFor", 1)[0]
+        render = html.split("      function renderModule()", 1)[1].split("      async function loadMarketData", 1)[0]
+        subprocess.run(["node", "-"], input="""
+const assert = require("node:assert/strict");
+const marketState = {data: {dataStatus: "partial", isStale: true}};
+const elements = {};
+const $ = (selector) => elements[selector] ??= {classList: {toggle() {}}};
+const currentModule = () => "tradfi";
+const escapeHtml = String, formatTime = String;
+const renderCategories = () => {}, renderMetrics = () => {}, renderReport = () => {}, renderHeatmap = () => {};
+""" + "const coverageLabel =" + helpers + "function renderModule()" + render + """
+renderModule();
+assert.equal($("#health").textContent, "● DATA HEALTH · PARTIAL");
+assert.match($("#api-status").innerHTML, /API STATUS · PARTIAL/);
+assert.doesNotMatch($("#auto-status").innerHTML, /stale data visible/);
+for (const quote of [undefined, {dataStatus: "unavailable", isStale: true}]) {
+    const markup = statusMarkup(quote);
+    assert.ok(markup.includes(">UNAVAILABLE</span>"));
+    assert.ok(!markup.includes("STALE"));
+}
+assert.ok(statusMarkup({dataStatus: "stale"}).includes(">STALE</span>"));
+""", text=True, check=True)
