@@ -203,3 +203,29 @@ assert.match(unavailable, />UNAVAILABLE<\/span>/);
 assert.doesNotMatch(unavailable, /STALE/);
 assert.match(statusMarkup({dataStatus: "stale"}, {}), />STALE<\/span>/);
 """, text=True, check=True, env={**os.environ, "TZ": "America/Sao_Paulo"})
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is needed to exercise the dashboard JavaScript")
+    def test_liquidity_header_uses_series_source_and_status(self):
+        source = (Path(__file__).resolve().parents[1] / "app.py").read_text()
+        self.assertIn('id="heatmap-source"', source)
+        script = source.split("      function renderHeatmap()", 1)[1].split("      function brazilHoliday", 1)[0]
+        subprocess.run(["node", "-"], input="""
+const assert = require("node:assert/strict");
+const marketState = {};
+const elements = {};
+const $ = (selector) => elements[selector] ??= {};
+const escapeHtml = String, formatNumber = String, formatTime = String;
+""" + "function renderHeatmap()" + script + """
+const series = {prices: [100], volumes: [10]};
+for (const [overview, expected] of [
+    [null, "CONNECTING"],
+    [{source: "Yahoo Finance", heatmap: {...series, source: "Deribit"}}, "DERIBIT"],
+    [{heatmap: {...series, source: "Deribit", stale: true}}, "DERIBIT · STALE"],
+    [{heatmap: {prices: [], source: "Unavailable"}}, "UNAVAILABLE"],
+    [{heatmap: {...series, source: "Yahoo Finance"}}, "YAHOO FINANCE"],
+]) {
+    marketState.data = overview;
+    renderHeatmap();
+    assert.equal($("#heatmap-source").textContent, "SOURCE · " + expected);
+}
+""", text=True, check=True)

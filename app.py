@@ -561,7 +561,7 @@ html = r"""﻿<!doctype html>
                   <div class="eyebrow" style="color:var(--amber)">06 · Liquidity intelligence module</div>
                  <h2 id="heatmap-title">Volume profile &amp; institutional liquidity</h2>
                 </div>
-                <div class="panel-tools"><span class="source">SOURCE · YAHOO FINANCE</span><button class="button secondary" id="heatmap-report">INCLUDE IN REPORT</button></div>
+                <div class="panel-tools"><span class="source" id="heatmap-source">SOURCE · CONNECTING</span><button class="button secondary" id="heatmap-report">INCLUDE IN REPORT</button></div>
               </div>
               <div class="heatmap-grid">
                  <div class="heatmap-visual" id="heatmap-visual"><div class="loading-state">Waiting for a normalized price series…</div></div>
@@ -850,7 +850,10 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
       function renderHeatmap() {
         const overview = marketState.data;
         const heat = overview?.heatmap;
-        if (!heat || !heat.prices?.length) { $("#heatmap-visual").innerHTML = `<div class="loading-state">No liquidity series available.</div>`; $("#heatmap-note").innerHTML = `<div class="loading-state">${escapeHtml(heat?.source || "Provider series unavailable")}</div>`; return; }
+        const hasSeries = Boolean(heat?.prices?.length);
+        const source = hasSeries ? (heat.source || "Unknown provider").toUpperCase() : overview ? "UNAVAILABLE" : "CONNECTING";
+        $("#heatmap-source").textContent = `SOURCE · ${source}${hasSeries && heat.stale ? " · STALE" : ""}`;
+        if (!hasSeries) { $("#heatmap-visual").innerHTML = `<div class="loading-state">No liquidity series available.</div>`; $("#heatmap-note").innerHTML = `<div class="loading-state">${escapeHtml(heat?.source || "Provider series unavailable")}</div>`; return; }
         const max = Math.max(...heat.volumes, 1);
         $("#heatmap-visual").innerHTML = `<div class="eyebrow" style="color:var(--amber)">${escapeHtml(heat.title)}</div>${heat.prices.map((price, i) => { const width = Math.round(18 + (heat.volumes[i] / max) * 78); return `<div class="bar-row"><span>${escapeHtml(formatNumber(price))}</span><div class="bar-track"><div class="bar" style="width:${width}%"></div></div><span>${escapeHtml(Number(heat.volumes[i]).toFixed(2))}${escapeHtml(heat.unit)}</span></div>`; }).join("")}<div class="section-rule"></div><div class="mono" style="font-size:10px;color:var(--cyan)">REFERENCE · ${escapeHtml(formatNumber(heat.basePrice))}</div><div class="data-meta">${heat.stale ? "STALE · " : ""}${escapeHtml(heat.source)} · ${escapeHtml(formatTime(heat.timestamp))}</div>`;
         $("#heatmap-note").innerHTML = `<div class="eyebrow" style="color:var(--purple);margin-bottom:10px">Analyst readout</div><p><strong>${escapeHtml(heat.note)}</strong></p><div class="agent-kpis" style="margin-top:22px"><div class="mini-kpi"><div class="eyebrow">Spot</div><strong>${escapeHtml(formatNumber(heat.basePrice))}</strong></div><div class="mini-kpi"><div class="eyebrow">Source</div><strong>${escapeHtml(heat.source)}</strong></div><div class="mini-kpi"><div class="eyebrow">Clusters</div><strong>${heat.prices.length}</strong></div></div>`;
