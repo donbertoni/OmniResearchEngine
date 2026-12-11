@@ -442,8 +442,7 @@ def crm_push():
         return jsonify({"ok": False, "error": "CRM push is disabled: OMNI_CRM_PUSH_TOKEN is not configured."}), 503
     if not authorized:
         return jsonify({"ok": False, "error": "Unauthorized."}), 401
-    if request.content_length and request.content_length > CRM_MAX_PAYLOAD_BYTES:
-        return jsonify({"ok": False, "error": "Payload too large."}), 413
+    request.max_content_length = CRM_MAX_PAYLOAD_BYTES
     if not request.is_json:
         return jsonify({"ok": False, "error": "Content-Type must be application/json."}), 415
     payload, error = _validate_crm_payload(request.get_json(silent=True))

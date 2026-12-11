@@ -1,3 +1,4 @@
+import io
 import os
 import unittest
 from unittest import mock
@@ -60,6 +61,15 @@ class BackendSecurityTests(unittest.TestCase):
             res = self.client.post("/api/crm/push", json={"dispatch": True}, headers={"X-Omni-Token": TOKEN})
         self.assertEqual(res.status_code, 500)
         post.assert_not_called()
+
+    def test_crm_push_limits_body_size_including_streamed(self):
+        big = b'{"note": "' + b"a" * (backend.CRM_MAX_PAYLOAD_BYTES + 10) + b'"}'
+        headers = {"X-Omni-Token": TOKEN, "Content-Type": "application/json"}
+        with mock.patch.dict(os.environ, {"OMNI_CRM_PUSH_TOKEN": TOKEN}):
+            self.assertEqual(self.client.post("/api/crm/push", data=big, headers=headers).status_code, 413)
+            streamed = self.client.post("/api/crm/push", input_stream=io.BytesIO(big), headers=headers,
+                                        environ_overrides={"wsgi.input_terminated": True})
+            self.assertEqual(streamed.status_code, 413)
 
     def test_root_does_not_500_without_dashboard(self):
         with mock.patch.object(backend, "DASHBOARD_DIR", "/nonexistent"):
