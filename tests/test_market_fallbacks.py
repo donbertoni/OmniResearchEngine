@@ -1,4 +1,7 @@
 import json
+import os
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -182,3 +185,21 @@ class MarketFallbackTests(unittest.TestCase):
             self.assertEqual((row["dataStatus"], row["source"], row["timestamp"], row["as_of"]),
                              ("stale", "Yahoo Finance", original_time, original_time))
             self.assertTrue(row["stale"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is needed to exercise the dashboard JavaScript")
+    def test_root_dashboard_distinguishes_partial_stale_and_unavailable(self):
+        source = (Path(__file__).resolve().parents[1] / "app.py").read_text()
+        script = source.split("      const formatTime =", 1)[1].split("      const quoteFor", 1)[0]
+        subprocess.run(["node", "-"], input=r"""
+const assert = require("node:assert/strict");
+const escapeHtml = String;
+""" + "const formatTime =" + script + r"""
+assert.equal(formatTime("2024-01-02"), "02/01/2024");
+assert.equal(coverageLabel({coverageStatus: "partial", isStale: true}), "PARTIAL");
+assert.equal(coverageLabel({coverageStatus: "stale", isStale: true}), "STALE");
+assert.equal(coverageLabel({coverageStatus: "unavailable", isStale: true}), "UNAVAILABLE");
+const unavailable = statusMarkup({dataStatus: "unavailable", isStale: true}, {}, "TEST");
+assert.match(unavailable, />UNAVAILABLE<\/span>/);
+assert.doesNotMatch(unavailable, /STALE/);
+assert.match(statusMarkup({dataStatus: "stale"}, {}), />STALE<\/span>/);
+""", text=True, check=True, env={**os.environ, "TZ": "America/Sao_Paulo"})

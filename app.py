@@ -777,13 +777,16 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
       const formatNumber = (value, currency = "USD") => new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
       const formatPercent = (value) => value == null ? "—" : `${value >= 0 ? "+" : ""}${Number(value).toFixed(2)}%`;
       const formatTime = (value) => !value ? "timestamp unavailable" : /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split("-").reverse().join("/") : new Date(value).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "medium" });
+      const coverageLabel = (overview) => ({
+        live: "NOMINAL", partial: "PARTIAL", stale: "STALE", unavailable: "UNAVAILABLE"
+      }[overview?.coverageStatus || overview?.dataStatus] || "CONNECTING");
       const statusMarkup = (quote, overview = marketState.data, ticker = "") => {
-        const stale = quote ? quote.isStale : overview?.isStale;
-        const status = quote?.dataStatus || overview?.dataStatus || "demo";
-        const source = quote?.source || overview?.source || "unknown provider";
+        const status = quote?.dataStatus || (overview ? "unavailable" : "connecting");
+        const stale = status === "stale";
+        const source = quote?.source || (status === "unavailable" ? "Unavailable" : "unknown provider");
         const timestamp = quote?.timestamp || overview?.asOf;
         const prefix = ticker || quote?.symbol || "";
-        return `<div class="data-meta ${stale ? "stale" : ""}"><span class="data-status ${status}">${status.toUpperCase()}${stale ? " · STALE" : ""}</span>${prefix ? ` · ${escapeHtml(prefix)}` : ""} · ${escapeHtml(source)} · ${escapeHtml(formatTime(timestamp))}</div>${quote?.error ? `<div class="stale-note">Provider warning: ${escapeHtml(quote.error)}</div>` : ""}`;
+        return `<div class="data-meta ${stale ? "stale" : ""}"><span class="data-status ${status}">${status.toUpperCase()}</span>${prefix ? ` · ${escapeHtml(prefix)}` : ""} · ${escapeHtml(source)}${status !== "unavailable" ? ` · ${escapeHtml(formatTime(timestamp))}` : ""}</div>${quote?.error ? `<div class="stale-note">Provider warning: ${escapeHtml(quote.error)}</div>` : ""}`;
       };
       const quoteFor = (symbol) => marketState.data?.assets?.find((asset) => asset.symbol === symbol);
       const displayPrice = (quote) => quote && quote.dataStatus !== "unavailable" ? `${quote.assetClass === "equity" && quote.symbol.endsWith(".SA") ? "R$ " : "$ "}${formatNumber(quote.price)}` : "NO DATA";
@@ -831,7 +834,7 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
         const selected = new Set(Array.from(document.querySelectorAll("#category-grid input[data-category]:checked")).map((input) => input.dataset.category));
         const categories = categoriesForModule();
         const sourceLabel = "OMNI Normalized Market Feed";
-        const lines = [`=== OMNI ${moduleName} REPORT ===`, configState.language === "EN" ? "Issuer: OMNIRESEARCH Engine | Analyst ID: CNPI-T 0000" : "Emissor: OMNIRESEARCH Engine | ID do analista: CNPI-T 0000", `Timestamp: ${formatTime(overview.asOf)} | Language: ${configState.language}`, `Data source: ${sourceLabel}`, `${configState.language === "EN" ? "Market state" : "Estado do mercado"}: ${overview.dataStatus}${overview.isStale ? " / STALE DATA" : ""}`, "", "--- ASSETS & MONITORED CATEGORIES ---"];
+        const lines = [`=== OMNI ${moduleName} REPORT ===`, configState.language === "EN" ? "Issuer: OMNIRESEARCH Engine | Analyst ID: CNPI-T 0000" : "Emissor: OMNIRESEARCH Engine | ID do analista: CNPI-T 0000", `Timestamp: ${formatTime(overview.asOf)} | Language: ${configState.language}`, `Data source: ${sourceLabel}`, `${configState.language === "EN" ? "Market state" : "Estado do mercado"}: ${overview.dataStatus}`, "", "--- ASSETS & MONITORED CATEGORIES ---"];
         categories.forEach(([categoryName, categoryAssets]) => {
           if (selected.size && !selected.has(categoryName)) return;
           lines.push("", `[${categoryName.toUpperCase()}]`);
@@ -872,6 +875,7 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
         $("#report-module").textContent = crypto ? "CRYPTO" : "TRADFI (MACRO)";
         $("#heatmap-title").textContent = crypto ? "Provider price path / Bitcoin" : "Provider price path / S&P 500";
         const overview = marketState.data;
+        const coverage = coverageLabel(overview);
         $("#source-label").textContent = overview?.source || "CONNECTING";
         $("#date-label").textContent = overview?.asOf ? new Date(overview.asOf).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }).toUpperCase() : "--";
         const marketClosed = tradfiMarketClosed();
@@ -881,10 +885,8 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
         $("#auto-status").innerHTML = marketClosed
           ? `<span class="status-dot closed"></span><strong>MARKET STATUS · CLOSED</strong> <span>${marketTime}</span>`
           : `<span class="status-dot${overview?.isStale ? " stale" : ""}"></span><strong>MARKET STATUS · OPEN</strong> <span>${marketTime}</span>`;
-        $("#api-status").innerHTML = marketClosed
-          ? `<i class="status-dot stale"></i>MARKET STATUS · CLOSED`
-          : `<i class="status-dot${overview?.isStale ? " stale" : ""}"></i>API STATUS · ${overview ? (overview.isStale ? "STALE WARNINGS" : "NOMINAL") : "CONNECTING"}`;
-        $("#health").textContent = marketClosed ? "● MARKET CLOSED · LAST BUSINESS-DAY QUOTES" : overview?.isStale ? "● DATA HEALTH · STALE" : overview ? "● DATA HEALTH · NOMINAL" : "● DATA HEALTH · CONNECTING";
+        $("#api-status").innerHTML = `<i class="status-dot${overview?.isStale ? " stale" : ""}"></i>API STATUS · ${coverage}`;
+        $("#health").textContent = `● DATA HEALTH · ${coverage}`;
         renderCategories();
         renderMetrics();
         renderReport();
@@ -893,7 +895,7 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
 
       async function loadMarketData(announce = false) {
         const boot = window.__OMNI_BOOTSTRAP__?.[currentModule()];
-        if (boot) { marketState.data = boot; marketState.error = null; marketState.loading = false; renderModule(); if (announce) toast("Market data refreshed."); return; }
+        if (boot) { marketState.data = boot; marketState.error = null; marketState.loading = false; renderModule(); if (announce) toast(`Market snapshot · ${coverageLabel(boot)}`); return; }
         const request = ++marketState.request;
         marketState.loading = true;
         marketState.error = null;
@@ -906,7 +908,7 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
           marketState.data = data;
           marketState.loading = false;
           renderModule();
-          if (announce) toast(data.isStale ? "Provider warning: stale or demo values are marked in the dashboard." : "Live market data refreshed.");
+          if (announce) toast(`Market data · ${coverageLabel(data)}`);
         } catch (error) {
           if (request !== marketState.request) return;
           marketState.loading = false;
@@ -963,7 +965,7 @@ const TRADFI_METRICS = [["S&P 500 INDEX", "SPX"], ["NASDAQ 100", "NDX"], ["VOLAT
 
       $("#refresh").addEventListener("click", () => loadMarketData(true));
       $("#print").addEventListener("click", () => window.print());
-      $("#health").addEventListener("click", () => toast(marketState.data?.isStale ? "Provider warnings are visible on affected values." : "All selected providers responded nominally."));
+      $("#health").addEventListener("click", () => toast(`Data health · ${coverageLabel(marketState.data)}`));
       $("#production").addEventListener("click", () => toast("Production queue armed. Select an output format to dispatch."));
       $("#crm-push").addEventListener("click", () => toast("CRM payload prepared in preview mode. No external request was sent."));
       $("#run-agent").addEventListener("click", () => toast("Agent execution queued for analyst review."));
