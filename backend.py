@@ -467,7 +467,10 @@ def crm_push():
 @app.errorhandler(Exception)
 def handle_error(error):
     if isinstance(error, HTTPException):
-        return jsonify({"ok": False, "error": error.name}), error.code
+        response = error.get_response()
+        response.set_data(json.dumps({"ok": False, "error": error.name}))
+        response.content_type = "application/json"
+        return response
     app.logger.exception("Unhandled API error")
     return jsonify({"ok": False, "error": "Internal server error."}), 500
 

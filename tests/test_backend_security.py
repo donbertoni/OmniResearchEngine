@@ -77,6 +77,12 @@ class BackendSecurityTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.get_json()["health"], "/api/health")
 
+    def test_method_not_allowed_keeps_allow_header(self):
+        res = self.client.get("/api/crm/push")
+        self.assertEqual(res.status_code, 405)
+        self.assertIn("POST", res.headers.get("Allow", ""))
+        self.assertEqual(res.get_json()["error"], "Method Not Allowed")
+
     def test_errors_do_not_leak_exception_text(self):
         self.assertEqual(self.client.get("/does-not-exist").status_code, 404)
         with mock.patch.object(backend, "_load_overview", side_effect=RuntimeError("secret-detail")):
