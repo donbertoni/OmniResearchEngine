@@ -230,10 +230,12 @@ def fetch_realtime_quotes(symbols_tuple, brapi_token=""):
 # -----------------------------------------------------------------------------
 # OMNI RESEARCH ENGINE - API FLASK
 # -----------------------------------------------------------------------------
+import hmac
 import os
 import time
 from datetime import datetime, timezone
 from flask import Flask, jsonify, request, Response, send_from_directory
+from werkzeug.exceptions import HTTPException
 
 try:
     from flask_cors import CORS
@@ -242,11 +244,28 @@ except ImportError:
 
 app = Flask(__name__)
 app.config["JSON_SORT_KEYS"] = False
+DEFAULT_CORS_ORIGINS = "http://localhost:8501,http://127.0.0.1:8501"
+
+
+def _cors_origins():
+    raw = os.getenv("OMNI_CORS_ORIGINS", DEFAULT_CORS_ORIGINS)
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    if "*" in origins:
+        app.logger.warning("Ignoring wildcard '*' in OMNI_CORS_ORIGINS; list explicit origins instead.")
+        origins = [origin for origin in origins if origin != "*"]
+    return origins
+
+
 if CORS:
-    CORS(app, resources={r"/api/*": {"origins": os.getenv("OMNI_CORS_ORIGINS", "*").split(",")}})
+    CORS(app, resources={r"/api/*": {"origins": _cors_origins()}})
 
 BRAPI_TOKEN = os.getenv("BRAPI_TOKEN", "")
 CACHE_TTL = int(os.getenv("OMNI_CACHE_TTL", "60"))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DASHBOARD_DIR = os.getenv("OMNI_DASHBOARD_DIR", BASE_DIR)
+DASHBOARD_FILE = "Omnidashboard.html"
+CRM_MAX_FIELD_LENGTH = 2000
+CRM_MAX_PAYLOAD_BYTES = 64 * 1024
 _market_cache = {}
 
 
@@ -304,9 +323,10 @@ def _load_overview(module, force=False):
     errors = []
     try:
         raw_quotes = fetch_realtime_quotes(symbols, brapi_token=BRAPI_TOKEN)
-    except Exception as exc:
+    except Exception:
+        app.logger.exception("Quote provider error")
         raw_quotes = {symbol: {"price": 0.0, "change": 0.0} for symbol in symbols}
-        errors.append(f"Quote provider error: {exc}")
+        errors.append("Quote provider error.")
     assets = []
     for category, category_assets in categories:
         for name, symbol in category_assets:
@@ -389,29 +409,73 @@ def run_agent():
     return jsonify({"ok": True, "status": "queued_for_review", "agent": agent, "module": module, "asset": asset, "tone": tone, "output": _report_text(module, [asset] if asset else None), "generatedAt": _utc_now()})
 
 
+def _crm_push_authorized():
+    expected = os.getenv("OMNI_CRM_PUSH_TOKEN", "").strip()
+    if not expected:
+        return None
+    auth = request.headers.get("Authorization", "")
+    provided = auth[7:].strip() if auth.lower().startswith("bearer ") else request.headers.get("X-Omni-Token", "").strip()
+    return bool(provided) and hmac.compare_digest(provided.encode(), expected.encode())
+
+
+def _validate_crm_payload(payload):
+    if not isinstance(payload, dict):
+        return None, "Payload must be a JSON object."
+    if "dispatch" in payload and not isinstance(payload["dispatch"], bool):
+        return None, "'dispatch' must be a boolean."
+    clean = {}
+    for key, value in payload.items():
+        if not isinstance(key, str) or len(key) > 100:
+            return None, "Payload keys must be strings of at most 100 characters."
+        if isinstance(value, str) and len(value) > CRM_MAX_FIELD_LENGTH:
+            return None, f"Field '{key}' exceeds {CRM_MAX_FIELD_LENGTH} characters."
+        if not isinstance(value, (str, int, float, bool, list, dict)) and value is not None:
+            return None, f"Field '{key}' has an unsupported type."
+        clean[key] = value
+    return clean, None
+
+
 @app.post("/api/crm/push")
 def crm_push():
-    payload = request.get_json(silent=True) or {}
+    authorized = _crm_push_authorized()
+    if authorized is None:
+        return jsonify({"ok": False, "error": "CRM push is disabled: OMNI_CRM_PUSH_TOKEN is not configured."}), 503
+    if not authorized:
+        return jsonify({"ok": False, "error": "Unauthorized."}), 401
+    if request.content_length and request.content_length > CRM_MAX_PAYLOAD_BYTES:
+        return jsonify({"ok": False, "error": "Payload too large."}), 413
+    if not request.is_json:
+        return jsonify({"ok": False, "error": "Content-Type must be application/json."}), 415
+    payload, error = _validate_crm_payload(request.get_json(silent=True))
+    if error:
+        return jsonify({"ok": False, "error": error}), 400
     webhook = os.getenv("OMNI_CRM_WEBHOOK", "").strip()
+    crm_api_key = os.getenv("OMNI_CRM_API_KEY", "").strip()
     result = {"ok": True, "status": "preview", "message": "CRM payload prepared; no external request was sent.", "payload": payload}
     if webhook and payload.get("dispatch") is True:
+        headers = {"Authorization": f"Bearer {crm_api_key}"} if crm_api_key else {}
         try:
-            response = requests.post(webhook, json=payload, timeout=8)
+            response = requests.post(webhook, json=payload, headers=headers, timeout=8)
             result.update({"status": "sent" if response.ok else "error", "httpStatus": response.status_code})
-        except Exception as exc:
-            result.update({"status": "error", "message": str(exc)})
+        except Exception:
+            app.logger.exception("CRM webhook dispatch failed")
+            result.update({"ok": False, "status": "error", "message": "CRM webhook dispatch failed."})
     return jsonify(result)
 
 
 @app.errorhandler(Exception)
 def handle_error(error):
+    if isinstance(error, HTTPException):
+        return jsonify({"ok": False, "error": error.name}), error.code
     app.logger.exception("Unhandled API error")
-    return jsonify({"ok": False, "error": str(error)}), 500
+    return jsonify({"ok": False, "error": "Internal server error."}), 500
 
 
 @app.get("/")
 def dashboard():
-    return send_from_directory("/home/ubuntu", "Omnidashboard.html")
+    if os.path.isfile(os.path.join(DASHBOARD_DIR, DASHBOARD_FILE)):
+        return send_from_directory(DASHBOARD_DIR, DASHBOARD_FILE)
+    return jsonify({"ok": True, "service": "omni-research-engine", "message": f"{DASHBOARD_FILE} not found; API is available under /api.", "health": "/api/health"})
 
 
 if __name__ == "__main__":
