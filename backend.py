@@ -1,8 +1,20 @@
+import hmac
 import io
 import json
+import math
+import os
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from threading import Lock
+
 import requests
 import pandas as pd
 import yfinance as yf
+from flask import Flask, jsonify, request, Response, send_from_directory
+from werkzeug.exceptions import HTTPException
 
 # -----------------------------------------------------------------------------
 # ACERVO MESTRE DE DADOS & CATEGORIAS (TRADFI & CRYPTO)
@@ -104,7 +116,7 @@ def fmt_num(val, dec=2):
 
 def fmt_pct(val):
     if val is None or pd.isna(val):
-        return "0,00%"
+        return "--"
     sign = "+" if val > 0 else ""
     return f"{sign}{val:.2f}%".replace(".", ",")
 
@@ -132,111 +144,323 @@ def generate_pdf_report(text_content, company, timestamp):
     except Exception:
         return text_content.encode('utf-8')
 
-def fetch_btc_fng():
-    try:
-        res = requests.get("https://api.alternative.me/fng/", timeout=3)
-        if res.status_code == 200:
-            data = res.json()["data"][0]
-            return data.get("value", "62") + " / 100", data.get("value_classification", "Greed")
-    except Exception:
-        pass
-    return "62 / 100", "Greed"
+HTTP_TIMEOUT = 3
+MAX_RETRY_DELAY = 2
+PROVIDER_FAILURE_LIMIT = 2
+PROVIDER_COOLDOWN = 60
+_provider_failures = {}
+_provider_lock = Lock()
+_last_good = {}
 
-def fetch_global_crypto_data():
+CRYPTO_IDS = {
+    "BTC-USD": "bitcoin", "ETH-USD": "ethereum", "SOL-USD": "solana",
+    "BNB-USD": "binancecoin", "AVAX-USD": "avalanche-2", "UNI-USD": "uniswap",
+    "UNI7083-USD": "uniswap", "AAVE-USD": "aave", "LINK-USD": "chainlink",
+    "USDT-USD": "tether", "USDC-USD": "usd-coin", "DAI-USD": "dai",
+}
+BINANCE_PAIRS = {symbol: symbol.replace("-", "") for symbol in CRYPTO_IDS if symbol not in {"DAI-USD", "UNI7083-USD"}}
+BINANCE_PAIRS["UNI7083-USD"] = "UNIUSD"
+BRAPI_PUBLIC_SYMBOLS = {"PETR4.SA", "MGLU3.SA", "VALE3.SA", "ITUB4.SA"}
+
+
+def _provider_ready(provider):
+    with _provider_lock:
+        return time.monotonic() >= _provider_failures.get(provider, (0, 0))[1]
+
+
+def _provider_failed(provider):
+    with _provider_lock:
+        count, until = _provider_failures.get(provider, (0, 0))
+        now = time.monotonic()
+        if until and now >= until:
+            count = 0
+        count += 1
+        _provider_failures[provider] = (count, now + PROVIDER_COOLDOWN if count >= PROVIDER_FAILURE_LIMIT else 0)
+
+
+def _provider_succeeded(provider):
+    with _provider_lock:
+        _provider_failures.pop(provider, None)
+
+
+def _retry_delay(value):
+    if value:
+        try:
+            seconds = float(value)
+        except ValueError:
+            try:
+                seconds = parsedate_to_datetime(value).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                seconds = 0.25
+        if math.isfinite(seconds):
+            return min(MAX_RETRY_DELAY, max(0, seconds))
+    return 0.25
+
+
+def fetch_provider_json(provider, url, *, params=None, headers=None, response_type=dict):
+    if not _provider_ready(provider):
+        return None
+    for attempt in range(2):
+        delay = None
+        try:
+            response = requests.get(url, params=params, headers=headers, timeout=HTTP_TIMEOUT)
+            if response.ok:
+                data = response.json()
+                if isinstance(data, response_type):
+                    _provider_succeeded(provider)
+                    return data
+                break
+            if response.status_code == 429 or 500 <= response.status_code < 600:
+                delay = _retry_delay(response.headers.get("Retry-After"))
+            elif response.status_code in (401, 403, 451):
+                break
+            else:
+                return None
+        except (requests.Timeout, requests.ConnectionError):
+            delay = _retry_delay(None)
+        except (requests.RequestException, ValueError):
+            break
+        if attempt or delay is None:
+            break
+        time.sleep(delay)
+    _provider_failed(provider)
+    return None
+
+
+def _number(value):
     try:
-        res = requests.get("https://api.coingecko.com/api/v3/global", timeout=3)
-        if res.status_code == 200:
-            data = res.json()["data"]
-            btc_d = data.get("market_cap_percentage", {}).get("btc", 56.8)
-            usdt_d = data.get("market_cap_percentage", {}).get("usdt", 5.2)
-            return {
-                "btc_d_val": f"{btc_d:.2f}%".replace(".", ","),
-                "btc_d_chg": 0.35,
-                "usdt_d_val": f"{usdt_d:.2f}%".replace(".", ","),
-                "usdt_d_chg": -0.18
-            }
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _object(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _rows(value):
+    return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+
+def _as_of(value, unit="s", *, date_only=False):
+    try:
+        number = _number(value)
+        timestamp = (pd.Timestamp(number, unit=unit, tz="UTC") if number is not None
+                     else pd.to_datetime(value, utc=not date_only))
+        if pd.notna(timestamp):
+            return timestamp.date().isoformat() if date_only else timestamp.isoformat()
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        pass
+    return _utc_now()
+
+
+def _quote(price, change, source, timestamp=None, *, unit="s", date_only=False):
+    price = _number(price)
+    if price is not None and price > 0:
+        return {"price": price, "change": _number(change), "source": source, "stale": False,
+                "as_of": _as_of(timestamp, unit, date_only=date_only)}
+    return None
+
+
+def with_last_good(key, value):
+    if value is not None:
+        _last_good[key] = dict(value, stale=False)
+        return dict(value, stale=False)
+    if key in _last_good:
+        return dict(_last_good[key], stale=True)
+    return None
+
+
+def download_yahoo(tickers, **kwargs):
+    provider = "Yahoo Finance"
+    if not _provider_ready(provider):
+        return None
+    try:
+        data = yf.download(tickers, progress=False, timeout=HTTP_TIMEOUT, threads=4, **kwargs)
+        if data is not None and not data.dropna(how="all").empty:
+            _provider_succeeded(provider)
+            return data
     except Exception:
         pass
-    return {"btc_d_val": "56,80%", "btc_d_chg": 0.35, "usdt_d_val": "5,20%", "usdt_d_chg": -0.18}
+    _provider_failed(provider)
+    return None
+
+
+def _yahoo_quotes(symbols):
+    aliases = {symbol: "UNI7083-USD" if symbol == "UNI-USD" else symbol for symbol in symbols}
+    tickers = list(dict.fromkeys(aliases.values()))
+    data = download_yahoo(tickers, period="5d", interval="1d", group_by="ticker")
+    quotes = {}
+    if data is None:
+        return quotes
+    for symbol, ticker in aliases.items():
+        frame = data.get(ticker) if isinstance(data.columns, pd.MultiIndex) else data if len(tickers) == 1 else None
+        if frame is None or "Close" not in frame:
+            continue
+        close = frame["Close"].dropna()
+        if not close.empty:
+            price = _number(close.iloc[-1])
+            prev = _number(close.iloc[-2]) if len(close) >= 2 else None
+            change = (price / prev - 1) * 100 if price and prev and prev > 0 else None
+            quote = _quote(price, change, "Yahoo Finance", close.index[-1], date_only=True)
+            if quote:
+                quotes[symbol] = quote
+    return quotes
+
 
 def fetch_brapi_fallback(failed_symbols, token=""):
-    brapi_quotes = {}
-    if not failed_symbols:
-        return brapi_quotes
-    token_clean = token.split("=")[-1].strip().replace('"', '').replace("'", "") if token else ""
-    sym_map = {sym.replace(".SA", "").strip().upper(): sym for sym in failed_symbols}
-    clean_symbols_str = ",".join(sym_map.keys())
-    headers = {"User-Agent": "Mozilla/5.0"}
-    params = {"token": token_clean} if token_clean else {}
-    try:
-        url = f"https://brapi.dev/api/quote/{clean_symbols_str}"
-        res = requests.get(url, params=params, headers=headers, timeout=6)
-        if res.status_code == 200:
-            for item in res.json().get("results", []):
-                raw_sym = str(item.get("symbol", "")).upper()
-                orig_sym = sym_map.get(raw_sym, raw_sym + ".SA")
-                price = item.get("regularMarketPrice") or item.get("close") or item.get("price") or 0.0
-                chg = item.get("regularMarketChangePercent") or item.get("changePercent") or 0.0
-                if price and float(price) > 0:
-                    brapi_quotes[orig_sym] = {"price": float(price), "change": float(chg), "source": "BRAPI"}
-    except Exception:
-        pass
-    return brapi_quotes
+    token = token.strip()
+    symbols = [symbol for symbol in failed_symbols if token or symbol in BRAPI_PUBLIC_SYMBOLS]
+    if not symbols:
+        return {}
+
+    def fetch(symbol):
+        ticker = symbol.removesuffix(".SA")
+        data = fetch_provider_json("BRAPI", f"https://brapi.dev/api/quote/{ticker}",
+                                   headers={"Authorization": f"Bearer {token}"} if token else None)
+        for row in _rows((data or {}).get("results")):
+            if row.get("symbol") == ticker:
+                return symbol, _quote(row.get("regularMarketPrice"), row.get("regularMarketChangePercent"),
+                                      "BRAPI", row.get("regularMarketTime"))
+        return symbol, None
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        return {symbol: quote for symbol, quote in executor.map(fetch, symbols) if quote}
+
+
+def _coingecko_quotes(symbols):
+    ids = {symbol: CRYPTO_IDS[symbol] for symbol in symbols if symbol in CRYPTO_IDS}
+    if not ids:
+        return {}
+    data = fetch_provider_json(
+        "CoinGecko", "https://api.coingecko.com/api/v3/simple/price",
+        params={"ids": ",".join(dict.fromkeys(ids.values())), "vs_currencies": "usd",
+                "include_24hr_change": "true", "include_last_updated_at": "true"},
+    ) or {}
+    quotes = {}
+    for symbol, coin_id in ids.items():
+        row = _object(data.get(coin_id))
+        quote = _quote(row.get("usd"), row.get("usd_24h_change"), "CoinGecko", row.get("last_updated_at"))
+        if quote:
+            quotes[symbol] = quote
+    return quotes
+
+
+def _binance_quotes(symbols):
+    pairs = {symbol: BINANCE_PAIRS[symbol] for symbol in symbols if symbol in BINANCE_PAIRS}
+    if not pairs:
+        return {}
+    data = fetch_provider_json(
+        "Binance.US", "https://api.binance.us/api/v3/ticker/24hr",
+        params={"symbols": json.dumps(list(dict.fromkeys(pairs.values())), separators=(",", ":"))},
+        response_type=list,
+    )
+    by_pair = {row["symbol"]: row for row in _rows(data) if isinstance(row.get("symbol"), str)}
+    quotes = {}
+    for symbol, pair in pairs.items():
+        row = by_pair.get(pair, {})
+        quote = _quote(row.get("lastPrice"), row.get("priceChangePercent"),
+                       "Binance.US", row.get("closeTime"), unit="ms")
+        if quote:
+            quotes[symbol] = quote
+    return quotes
+
+
+def _fx_pairs(symbols):
+    pairs = {}
+    for symbol in symbols:
+        match = re.fullmatch(r"([A-Z]{3})?([A-Z]{3})=X", symbol)
+        if match:
+            base, target = match.groups()
+            pairs[symbol] = (base or "USD", target)
+    return pairs
+
+
+def _awesome_quotes(symbols):
+    pairs = _fx_pairs(symbols)
+    if not pairs:
+        return {}
+    tickers = ",".join("-".join(pair) for pair in dict.fromkeys(pairs.values()))
+    data = fetch_provider_json("AwesomeAPI", f"https://economia.awesomeapi.com.br/json/last/{tickers}") or {}
+    quotes = {}
+    for symbol, pair in pairs.items():
+        row = _object(data.get("".join(pair)))
+        quote = _quote(row.get("bid"), row.get("pctChange"), "AwesomeAPI", row.get("timestamp"))
+        if quote:
+            quotes[symbol] = quote
+    return quotes
+
+
+def _frankfurter_quotes(symbols):
+    pairs = _fx_pairs(symbols)
+    quotes = {}
+    for base in dict.fromkeys(pair[0] for pair in pairs.values()):
+        targets = {symbol: target for symbol, (origin, target) in pairs.items() if origin == base}
+        data = fetch_provider_json(
+            "Frankfurter", "https://api.frankfurter.dev/v1/latest",
+            params={"base": base, "symbols": ",".join(dict.fromkeys(targets.values()))},
+        ) or {}
+        for symbol, target in targets.items():
+            quote = _quote(_object(data.get("rates")).get(target), None, "Frankfurter", data.get("date"), date_only=True)
+            if quote:
+                quotes[symbol] = quote
+    return quotes
+
 
 def fetch_realtime_quotes(symbols_tuple, brapi_token=""):
-    quotes = {sym: {"price": 0.0, "change": 0.0, "source": "Unavailable"} for sym in symbols_tuple}
-    alias_map = {"UNI-USD": "UNI7083-USD"}
-    try:
-        download_list = [alias_map.get(s, s) for s in symbols_tuple]
-        if "ES=F" not in download_list:
-            download_list.append("ES=F")
-        df_data = yf.download(download_list, period="5d", interval="1d", group_by="ticker", progress=False)
-        for orig_sym in symbols_tuple + ("ES=F",):
-            actual_sym = alias_map.get(orig_sym, orig_sym)
-            try:
-                df_sym = df_data if len(download_list) == 1 else (df_data[actual_sym] if actual_sym in df_data.columns.get_level_values(0) else None)
-                if df_sym is not None and not df_sym.empty:
-                    df_clean = df_sym.dropna(subset=["Close"])
-                    if len(df_clean) >= 1:
-                        p = float(df_clean["Close"].iloc[-1])
-                        prev = float(df_clean["Close"].iloc[-2]) if len(df_clean) >= 2 else p
-                        c = ((p - prev) / prev) * 100 if prev > 0 else 0.0
-                        if p > 0:
-                            quotes[orig_sym] = {"price": p, "change": c, "source": "Yahoo Finance"}
-            except Exception:
-                pass
-    except Exception:
-        pass
+    symbols = tuple(dict.fromkeys(symbols_tuple))
+    if not symbols:
+        return {}
+    quotes = _yahoo_quotes(symbols)
+    for fallback in (_coingecko_quotes, _binance_quotes, _awesome_quotes, _frankfurter_quotes):
+        quotes.update(fallback([symbol for symbol in symbols if symbol not in quotes]))
+    b3 = [symbol for symbol in symbols if symbol not in quotes and symbol.endswith(".SA")]
+    quotes.update(fetch_brapi_fallback(b3, token=brapi_token))
+    unavailable = {"price": 0.0, "change": None, "source": "Unavailable", "stale": False, "as_of": None}
+    return {symbol: with_last_good(("quote", symbol), quotes.get(symbol)) or unavailable.copy() for symbol in symbols}
 
-    for orig_sym in [s for s, v in quotes.items() if v["price"] == 0.0]:
-        try:
-            hist = yf.Ticker(alias_map.get(orig_sym, orig_sym)).history(period="5d").dropna(subset=["Close"])
-            if not hist.empty:
-                p = float(hist["Close"].iloc[-1])
-                prev = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else p
-                c = ((p - prev) / prev) * 100 if prev > 0 else 0.0
-                if p > 0:
-                    quotes[orig_sym] = {"price": p, "change": c, "source": "Yahoo Finance"}
-        except Exception:
-            pass
 
-    failed_b3 = [sym for sym, val in quotes.items() if (val["price"] == 0.0 or pd.isna(val["price"])) and sym.endswith(".SA")]
-    if failed_b3:
-        for sym, data_dict in fetch_brapi_fallback(failed_b3, token=brapi_token).items():
-            quotes[sym] = data_dict
-    return quotes
+def _indicator(key, value, source, timestamp, *, classification=None):
+    value = _number(value)
+    current = None
+    if value is not None and 0 <= value <= 100:
+        current = {"price": value, "change": None, "source": source,
+                   "as_of": _as_of(timestamp), "classification": classification}
+    return with_last_good(("indicator", key), current)
+
+
+def fetch_btc_fng():
+    data = fetch_provider_json("Alternative.me", "https://api.alternative.me/fng/") or {}
+    rows = _rows(data.get("data"))
+    row = rows[0] if rows else {}
+    return _indicator("FEAR_GREED", row.get("value"), "Alternative.me", row.get("timestamp"),
+                      classification=row.get("value_classification"))
+
+
+def fetch_global_crypto_data():
+    gecko = fetch_provider_json("CoinGecko", "https://api.coingecko.com/api/v3/global") or {}
+    global_data = _object(gecko.get("data"))
+    shares = _object(global_data.get("market_cap_percentage"))
+    values = {key: _number(shares.get(coin)) for key, coin in (("BTC_D", "btc"), ("USDT_D", "usdt"))}
+    sources = {key: ("CoinGecko", global_data.get("updated_at")) for key in values}
+    missing = [key for key, value in values.items() if value is None or not 0 <= value <= 100]
+    if missing:
+        paprika = fetch_provider_json("CoinPaprika", "https://api.coinpaprika.com/v1/global") or {}
+        for key in missing:
+            sources[key] = ("CoinPaprika", paprika.get("last_updated"))
+            if key == "BTC_D":
+                values[key] = paprika.get("bitcoin_dominance_percentage")
+            elif (total := _number(paprika.get("market_cap_usd"))) and total > 0:
+                ticker = fetch_provider_json("CoinPaprika", "https://api.coinpaprika.com/v1/tickers/usdt-tether") or {}
+                cap = _number(_object(_object(ticker.get("quotes")).get("USD")).get("market_cap"))
+                values[key] = 100 * cap / total if cap is not None else None
+    return {key: _indicator(key, value, *sources[key]) for key, value in values.items()}
 
 
 # -----------------------------------------------------------------------------
 # OMNI RESEARCH ENGINE - API FLASK
 # -----------------------------------------------------------------------------
-import hmac
-import os
-import time
-from datetime import datetime, timezone
-from flask import Flask, jsonify, request, Response, send_from_directory
-from werkzeug.exceptions import HTTPException
-
 try:
     from flask_cors import CORS
 except ImportError:
@@ -259,7 +483,6 @@ def _cors_origins():
 if CORS:
     CORS(app, resources={r"/api/*": {"origins": _cors_origins()}})
 
-BRAPI_TOKEN = os.getenv("BRAPI_TOKEN", "")
 CACHE_TTL = int(os.getenv("OMNI_CACHE_TTL", "60"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DASHBOARD_DIR = os.getenv("OMNI_DASHBOARD_DIR", BASE_DIR)
@@ -283,76 +506,115 @@ def _module_catalog(module):
         if "Crypto" not in key and "Digital" not in value.get("tag", "")
     }
     categories = []
-    symbols = []
     for category, data in source.items():
         assets = []
         for item in data.get("assets", []):
             name, symbol = item[0], item[1]
             assets.append((name, symbol))
-            if symbol not in symbols:
-                symbols.append(symbol)
         categories.append((category, assets))
-    return categories, symbols
+    return categories
 
 
 def _quote_payload(name, symbol, quote, timestamp, source, status, error=None, sparkline=None):
-    price = float(quote.get("price", 0) or 0)
-    change = float(quote.get("change", 0) or 0)
+    change = quote.get("change")
+    as_of = quote.get("as_of")
     return {
-        "name": name, "symbol": symbol, "price": price,
-        "changePercent": change,
+        "name": name, "symbol": symbol, "price": quote.get("price", 0.0),
+        "changePercent": change if change is not None or symbol in {"BTC_D", "USDT_D", "FEAR_GREED"} else 0.0,
+        "hasChange": change is not None,
         "assetClass": "crypto" if ("-USD" in symbol or symbol in {"BTC-USD", "ETH-USD"}) else "equity",
-        "source": source, "dataStatus": status, "isStale": status != "live",
-        "timestamp": timestamp, "sparkline": sparkline or [], "error": error,
+        "source": source, "dataStatus": status, "isStale": status != "live", "stale": status == "stale",
+        "timestamp": as_of or timestamp, "as_of": as_of, "sparkline": sparkline or [], "error": error,
     }
+
+
+def _market_row(name, symbol, quote, timestamp, *, indicator=False):
+    quote = quote or {}
+    status = ("stale" if quote.get("stale") else "live") if quote.get("source") not in (None, "Unavailable") else "unavailable"
+    row = _quote_payload(name, symbol, quote, timestamp, quote.get("source", "Unavailable"), status)
+    if indicator:
+        row["assetClass"] = "crypto"
+        if status == "unavailable":
+            row["price"] = None
+    return row
+
+
+def build_market_overview(module, categories=None):
+    if categories is None:
+        categories = _module_catalog(module)
+    benchmark_defs = MACRO_BENCHMARKS if module == "tradfi" else CRYPTO_BENCHMARKS
+    symbols = tuple(dict.fromkeys(
+        [symbol for _, items in categories for _, symbol in items]
+        + [item["ticker"] for item in benchmark_defs if "ticker" in item]
+    ))
+    raw_quotes = fetch_realtime_quotes(symbols, brapi_token=os.getenv("BRAPI_TOKEN", ""))
+    indicators = {}
+    if module == "crypto":
+        indicators = fetch_global_crypto_data()
+        indicators["FEAR_GREED"] = fetch_btc_fng()
+    timestamp = _utc_now()
+    assets = [_market_row(name, symbol, raw_quotes.get(symbol), timestamp)
+              for _, items in categories for name, symbol in items]
+    benchmarks = []
+    metrics = []
+    for definition in benchmark_defs:
+        key = definition["key"]
+        symbol = definition.get("ticker", key)
+        is_indicator = "ticker" not in definition
+        quote = indicators.get(key) if is_indicator else raw_quotes.get(symbol)
+        row = _market_row(definition["label"], symbol, quote, timestamp, indicator=is_indicator)
+        benchmarks.append(row)
+        value = "NO DATA"
+        change = f"{row['changePercent']:+.2f}%" if row["hasChange"] else "—"
+        if row["dataStatus"] != "unavailable":
+            if key == "FEAR_GREED":
+                value = f"{row['price']:.0f} / 100"
+                classification = quote.get("classification")
+                if classification:
+                    change = f"Sentiment: {classification}"
+            elif is_indicator:
+                value = f"{row['price']:.2f}%"
+            else:
+                value = f"{definition.get('prefix', '')}{row['price']:,.2f}"
+        metrics.append(dict(row, label=row["name"], value=value, change=change,
+                            changeValue=row["changePercent"] if row["hasChange"] else None,
+                            ticker={"BTC_D": "BTC.D", "USDT_D": "USDT.D"}.get(key, symbol), key=key))
+    all_quotes = assets + benchmarks
+    available = [item for item in all_quotes if item["dataStatus"] != "unavailable"]
+    live = sum(item["dataStatus"] == "live" for item in available)
+    stale = len(available) - live
+    missing = len(all_quotes) - len(available)
+    status = ("unavailable" if not available else "stale" if not live
+              else "partial" if stale or missing else "live")
+    sources = sorted({item["source"] for item in available})
+    errors = []
+    if missing:
+        errors.append(f"{missing} market entries unavailable.")
+    if stale:
+        errors.append(f"{stale} market entries use last-known-good data.")
+    overview = {
+        "module": module, "asOf": timestamp,
+        "source": " / ".join(sources) or "Unavailable",
+        "dataStatus": status, "coverageStatus": status,
+        "isStale": status != "live", "assets": all_quotes,
+        "categories": [{"name": name, "assets": [{"name": n, "symbol": s} for n, s in items]} for name, items in categories],
+        "benchmarks": benchmarks, "metrics": metrics,
+        "kpis": {"advancing": sum(x["hasChange"] and x["changePercent"] > 0 for x in available),
+                 "declining": sum(x["hasChange"] and x["changePercent"] < 0 for x in available),
+                 "total": len(all_quotes), "available": len(available),
+                 "live": live, "stale": stale, "unavailable": missing},
+        "errors": errors,
+    }
+    return overview, raw_quotes
 
 
 def _load_overview(module, force=False):
     module = _module_name(module)
-    now = time.time()
     cached = _market_cache.get(module)
-    if cached and not force and now - cached["created"] < CACHE_TTL:
+    if cached and not force and time.monotonic() - cached["created"] < CACHE_TTL:
         return cached["data"]
-    categories, symbols = _module_catalog(module)
-    if module == "tradfi":
-        symbols = symbols + [item["ticker"] for item in MACRO_BENCHMARKS]
-    else:
-        symbols = symbols + [item["ticker"] for item in CRYPTO_BENCHMARKS if item.get("ticker")]
-    symbols = tuple(dict.fromkeys(symbols))
-    timestamp = _utc_now()
-    errors = []
-    try:
-        raw_quotes = fetch_realtime_quotes(symbols, brapi_token=BRAPI_TOKEN)
-    except Exception:
-        app.logger.exception("Quote provider error")
-        raw_quotes = {symbol: {"price": 0.0, "change": 0.0} for symbol in symbols}
-        errors.append("Quote provider error.")
-    assets = []
-    for category, category_assets in categories:
-        for name, symbol in category_assets:
-            quote = raw_quotes.get(symbol, {"price": 0.0, "change": 0.0})
-            status = "live" if quote.get("price", 0) else "unavailable"
-            assets.append(_quote_payload(name, symbol, quote, timestamp, "Yahoo Finance / BRAPI", status))
-    benchmarks = []
-    benchmark_defs = MACRO_BENCHMARKS if module == "tradfi" else CRYPTO_BENCHMARKS
-    for definition in benchmark_defs:
-        symbol = definition.get("ticker")
-        if not symbol:
-            continue
-        quote = raw_quotes.get(symbol, {"price": 0.0, "change": 0.0})
-        benchmarks.append(_quote_payload(definition["label"], symbol, quote, timestamp, definition.get("badge", "provider"), "live" if quote.get("price") else "unavailable"))
-    all_quotes = assets + benchmarks
-    available = [item for item in all_quotes if item["price"] > 0]
-    overview = {
-        "module": module, "asOf": timestamp,
-        "source": "Yahoo Finance / BRAPI fallback",
-        "dataStatus": "live" if available else "unavailable",
-        "isStale": not bool(available), "assets": all_quotes,
-        "categories": [{"name": name, "assets": [{"name": n, "symbol": s} for n, s in items]} for name, items in categories],
-        "benchmarks": benchmarks,
-        "kpis": {"advancing": sum(1 for x in available if x["changePercent"] > 0), "declining": sum(1 for x in available if x["changePercent"] < 0), "total": len(all_quotes), "available": len(available)},
-        "errors": errors + (["No provider quote returned for the selected symbols."] if not available else []),
-    }
+    overview, _ = build_market_overview(module)
+    now = time.monotonic()
     _market_cache[module] = {"created": now, "data": overview}
     return overview
 
@@ -363,8 +625,13 @@ def _report_text(module, selected_symbols=None):
     assets = [x for x in overview["assets"] if not selected or x["symbol"] in selected]
     lines = [f"=== OMNI {module.upper()} REPORT ===", "Emissor: OMNIRESEARCH Engine | Modo: pesquisa e educação financeira", f"Gerado em: {overview['asOf']}", f"Status dos dados: {overview['dataStatus']}", "", "--- COTAÇÕES NORMALIZADAS ---"]
     for item in assets:
-        price = fmt_num(item["price"]) if item["price"] else "--"
-        lines.append(f"{item['name']} ({item['symbol']}): {price} | {fmt_pct(item['changePercent'])} | {item['source']} | {item['dataStatus']}")
+        price = fmt_num(item["price"]) if item["dataStatus"] != "unavailable" else "--"
+        if item["symbol"] == "FEAR_GREED" and item["price"] is not None:
+            price = f"{item['price']:.0f} / 100"
+        elif item["symbol"] in {"BTC_D", "USDT_D"} and item["price"] is not None:
+            price = f"{item['price']:.2f}%"
+        change = fmt_pct(item["changePercent"]) if item["hasChange"] else "--"
+        lines.append(f"{item['name']} ({item['symbol']}): {price} | {change} | {item['source']} | {item['dataStatus']}")
     lines += ["", f"Fontes: {overview['source']}", f"Amplitude: {overview['kpis']['advancing']} altas / {overview['kpis']['declining']} baixas"]
     if overview.get("errors"):
         lines += ["", "Avisos:"] + [f"- {error}" for error in overview["errors"]]
